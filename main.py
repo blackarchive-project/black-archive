@@ -7,6 +7,8 @@ from urllib.parse import quote
 
 import aiohttp
 import dns.resolver
+import phonenumbers
+from phonenumbers import carrier, geocoder, number_type, PhoneNumberType
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
@@ -21,24 +23,26 @@ dp = Dispatcher()
 
 MENU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🔎 Username"), KeyboardButton(text="✉️ Email")],
-        [KeyboardButton(text="🌐 Домен"), KeyboardButton(text="🛰 IP")],
-        [KeyboardButton(text="ℹ️ О боте"), KeyboardButton(text="🛡 Правила")],
+        [KeyboardButton(text="🔎 Поиск username"), KeyboardButton(text="📱 Поиск телефона")],
+        [KeyboardButton(text="✉️ Проверка email"), KeyboardButton(text="🌐 Проверка домена")],
+        [KeyboardButton(text="🛰 Проверка IP"), KeyboardButton(text="📚 О боте")],
+        [KeyboardButton(text="🛡 Правила и приватность")],
     ],
     resize_keyboard=True,
+    input_field_placeholder="Выбери модуль BLACK.ARCHIVE",
 )
 
 HELP_TEXT = (
-    "Пришли значение для проверки:\n"
-    "• Username — ник без @\n"
-    "• Email — адрес электронной почты\n"
-    "• Домен — например example.com\n"
-    "• IP — публичный IPv4 или IPv6\n\n"
-    "Проверки используют только открытые технические источники. "
-    "Они не подтверждают личность владельца и не ищут закрытые базы."
+    "BLACK.ARCHIVE // СПРАВКА\n\n"
+    "🔎 Username — поиск точных совпадений в публичных GitHub и GitLab.\n"
+    "📱 Телефон — проверка международного формата, страны, региона и справочных данных нумерации.\n"
+    "✉️ Email — формат адреса и MX-записи домена.\n"
+    "🌐 Домен — DNS и публичные RDAP-сведения.\n"
+    "🛰 IP — общедоступная информация о публичном IP.\n\n"
+    "Совпадения не доказывают личность или принадлежность аккаунтов одному человеку."
 )
 
-# The bot stores only the current mode in memory; no query history is saved.
+# Храним только выбранный режим до следующего сообщения; историю запросов не сохраняем.
 user_modes = {}
 
 
@@ -113,6 +117,63 @@ async def lookup_ip(value: str):
     )
 
 
+def lookup_phone(value: str):
+    raw = value.strip()
+    if len(raw) > 40:
+        raise ValueError("Слишком длинный ввод. Пришли один номер телефона.")
+    # Если номер введён без международного префикса, трактуем его как российский.
+    default_region = None if raw.startswith("+") or raw.startswith("00") else "RU"
+    normalized_input = "+" + raw[2:] if raw.startswith("00") else raw
+    try:
+        parsed = phonenumbers.parse(normalized_input, default_region)
+    except phonenumbers.NumberParseException:
+        raise ValueError("Не получилось распознать номер. Попробуй формат +7 999 123-45-67.")
+
+    if not phonenumbers.is_possible_number(parsed):
+        raise ValueError("Номер не подходит по длине или структуре для выбранной страны.")
+    if not phonenumbers.is_valid_number(parsed):
+        raise ValueError("Номер похож на телефонный, но не проходит проверку плана нумерации.")
+
+    region_code = phonenumbers.region_code_for_number(parsed)
+    country_name = geocoder.country_name_for_number(parsed, "ru") or region_code or "Не определена"
+    area = geocoder.description_for_number(parsed, "ru") or "Не определяется по справочнику"
+    intl = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+    national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
+    e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+
+    kind = number_type(parsed)
+    kind_names = {
+        PhoneNumberType.MOBILE: "Мобильный",
+        PhoneNumberType.FIXED_LINE: "Стационарный",
+        PhoneNumberType.FIXED_LINE_OR_MOBILE: "Стационарный / мобильный",
+        PhoneNumberType.TOLL_FREE: "Бесплатный номер",
+        PhoneNumberType.PREMIUM_RATE: "Платный сервисный номер",
+        PhoneNumberType.SHARED_COST: "Совместная тарификация",
+        PhoneNumberType.VOIP: "VoIP",
+        PhoneNumberType.PERSONAL_NUMBER: "Персональный номер",
+        PhoneNumberType.PAGER: "Пейджер",
+        PhoneNumberType.UAN: "Универсальный номер",
+        PhoneNumberType.VOICEMAIL: "Голосовая почта",
+    }
+    kind_text = kind_names.get(kind, "Тип не определён")
+    carrier_name = carrier.name_for_number(parsed, "ru")
+    carrier_text = carrier_name if carrier_name else "Нет надёжных справочных данных"
+
+    return (
+        "📱 ПРОВЕРКА НОМЕРА\n\n"
+        f"Международный формат: {intl}\n"
+        f"Национальный формат: {national}\n"
+        f"E.164: {e164}\n\n"
+        f"Страна: {country_name}\n"
+        f"Регион / зона: {area}\n"
+        f"Тип номера: {kind_text}\n"
+        f"Справочник оператора: {carrier_text}\n\n"
+        "⚠️ Справочник может быть неполным или устаревшим. Из-за переноса номера он не гарантирует текущего оператора.\n"
+        "Проверка не раскрывает владельца, адрес, местоположение или другие частные сведения.\n"
+        "Источник: открытые метаданные плана нумерации libphonenumber."
+    )
+
+
 async def lookup_email(value: str):
     email = value.strip()
     if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
@@ -128,7 +189,7 @@ async def lookup_email(value: str):
         mx_status = "MX-записи отсутствуют/недоступны"
     return (
         f"✉️ EMAIL: {email}\n\n"
-        f"Формат: корректный\n"
+        "Формат: корректный\n"
         f"Домен: {domain}\n"
         f"Почтовая инфраструктура: {mx_status}\n"
         f"MX: {mx_text}\n\n"
@@ -147,7 +208,7 @@ async def lookup_username(value: str):
     }
     lines = [f"🔎 USERNAME: {username}", "", "Проверка публичных профилей:"]
     timeout = aiohttp.ClientTimeout(total=8)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "BLACK-ARCHIVE-OSINT/0.2"}) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "BLACK-ARCHIVE-OSINT/0.3"}) as session:
         for service, url in urls.items():
             try:
                 async with session.get(url) as response:
@@ -167,11 +228,7 @@ async def lookup_username(value: str):
                         lines.append(f"⚠️ {service}: сервис вернул HTTP {response.status}")
             except Exception:
                 lines.append(f"⚠️ {service}: сервис временно недоступен")
-    lines += [
-        "",
-        "Совпадение ника не доказывает, что профили принадлежат одному человеку.",
-        "Проверены только GitHub и GitLab."
-    ]
+    lines += ["", "Совпадение ника не доказывает, что профили принадлежат одному человеку.", "Проверены только GitHub и GitLab."]
     return "\n".join(lines)
 
 
@@ -179,9 +236,9 @@ async def lookup_username(value: str):
 async def start(message: Message):
     user_modes.pop(message.from_user.id, None)
     await message.answer(
-        "BLACK.ARCHIVE // v0.2\n"
-        "Открытая разведка по публичным техническим источникам.\n\n"
-        "Выбери модуль ниже. Результаты придут прямо сюда.",
+        "BLACK.ARCHIVE // v0.3\n"
+        "ОТКРЫТЫЕ ИСТОЧНИКИ // OSINT\n\n"
+        "Выбери раздел. Результаты проверок будут показаны прямо здесь.",
         reply_markup=MENU,
     )
 
@@ -191,46 +248,59 @@ async def help_command(message: Message):
     await message.answer(HELP_TEXT, reply_markup=MENU)
 
 
-@dp.message(F.text == "🔎 Username")
+@dp.message(F.text == "🔎 Поиск username")
 async def username_mode(message: Message):
     user_modes[message.from_user.id] = "username"
-    await message.answer("Пришли username без @.")
+    await message.answer("🔎 Пришли username без @. Проверю точные совпадения в публичных GitHub и GitLab.")
 
 
-@dp.message(F.text == "✉️ Email")
-async def email_mode(message: Message):
-    user_modes[message.from_user.id] = "email"
-    await message.answer("Пришли email для проверки формата и MX-записей.")
-
-
-@dp.message(F.text == "🌐 Домен")
-async def domain_mode(message: Message):
-    user_modes[message.from_user.id] = "domain"
-    await message.answer("Пришли домен, например example.com.")
-
-
-@dp.message(F.text == "🛰 IP")
-async def ip_mode(message: Message):
-    user_modes[message.from_user.id] = "ip"
-    await message.answer("Пришли публичный IP-адрес.")
-
-
-@dp.message(F.text == "ℹ️ О боте")
-async def about(message: Message):
+@dp.message(F.text == "📱 Поиск телефона")
+async def phone_mode(message: Message):
+    user_modes[message.from_user.id] = "phone"
     await message.answer(
-        "BLACK.ARCHIVE v0.2\n"
-        "Бот собирает ограниченные публичные технические сведения.\n"
-        "Не устанавливает личность человека, не обращается к закрытым базам "
-        "и не сохраняет историю запросов."
+        "📱 Пришли номер телефона.\n\n"
+        "Поддерживаются российские номера и международный формат.\n"
+        "Примеры: +7 999 123-45-67 или +370 600 12345.\n\n"
+        "Покажу формат, страну, региональную зону и справочные данные нумерации — не личность владельца."
     )
 
 
-@dp.message(F.text == "🛡 Правила")
+@dp.message(F.text == "✉️ Проверка email")
+async def email_mode(message: Message):
+    user_modes[message.from_user.id] = "email"
+    await message.answer("✉️ Пришли email для проверки формата и MX-записей домена.")
+
+
+@dp.message(F.text == "🌐 Проверка домена")
+async def domain_mode(message: Message):
+    user_modes[message.from_user.id] = "domain"
+    await message.answer("🌐 Пришли домен, например example.com.")
+
+
+@dp.message(F.text == "🛰 Проверка IP")
+async def ip_mode(message: Message):
+    user_modes[message.from_user.id] = "ip"
+    await message.answer("🛰 Пришли публичный IP-адрес.")
+
+
+@dp.message(F.text == "📚 О боте")
+async def about(message: Message):
+    await message.answer(
+        "BLACK.ARCHIVE v0.3\n\n"
+        "Инструмент для проверки открытых технических данных: публичных профилей, телефонного плана нумерации, DNS, RDAP и IP-метаданных.\n\n"
+        "Бот не устанавливает личность частных лиц, не ищет домашние адреса и не использует утечки или закрытые базы. История запросов не сохраняется."
+    )
+
+
+@dp.message(F.text == "🛡 Правила и приватность")
 async def rules(message: Message):
     await message.answer(
-        "Используй результаты ответственно.\n"
-        "Нельзя использовать бота для преследования, доксинга или нарушения приватности.\n"
-        "Данные могут быть неполными или устаревшими. Проверяй первоисточники."
+        "🛡 ПРАВИЛА И ПРИВАТНОСТЬ\n\n"
+        "• Используй результаты ответственно.\n"
+        "• Не применяй бот для преследования, доксинга или нарушения приватности.\n"
+        "• Бот не ищет владельцев телефонных номеров и не раскрывает частные данные.\n"
+        "• Проверки могут быть неполными или устаревшими.\n"
+        "• Запросы не сохраняются в собственной базе бота."
     )
 
 
@@ -238,13 +308,15 @@ async def rules(message: Message):
 async def process_query(message: Message):
     mode = user_modes.get(message.from_user.id)
     if not mode:
-        await message.answer("Сначала выбери модуль в меню.", reply_markup=MENU)
+        await message.answer("Сначала выбери раздел в меню.", reply_markup=MENU)
         return
     user_modes.pop(message.from_user.id, None)
-    status = await message.answer("⏳ Проверяю открытые источники…")
+    status = await message.answer("⏳ Проверяю открытые источники и справочники…")
     try:
         if mode == "username":
             result = await lookup_username(message.text)
+        elif mode == "phone":
+            result = lookup_phone(message.text)
         elif mode == "email":
             result = await lookup_email(message.text)
         elif mode == "domain":
